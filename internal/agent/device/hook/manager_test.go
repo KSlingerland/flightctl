@@ -17,6 +17,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	gomock "go.uber.org/mock/gomock"
+	"sigs.k8s.io/yaml"
 )
 
 type command struct {
@@ -459,5 +460,98 @@ func expectExecCalls(mockExecuter *executer.MockExecuter, expectedCommands []com
 			func(ctx context.Context, workingDir, command string, args []string, env ...string) (string, string, int) {
 				return strings.Join(append([]string{command}, args...), " "), "", 0
 			}).Times(0)
+	}
+}
+
+// TestHookManagerRunActions verifies running actions that are not loaded from hooks.d.
+func TestHookManagerRunActions(t *testing.T) {
+	const certFile = "/etc/otelcol/certs/otel.crt"
+	const keyFile = "/etc/otelcol/certs/otel.key"
+	testCases := []struct {
+		name         string
+		actions      string
+		createdFiles []string
+		updatedFiles []string
+		setupMocks   func(*executer.MockExecuter)
+		expectedErr  string
+	}{
+		{
+			name: "When actions have no conditions it should run them in order",
+			actions: `
+- run: echo first
+- run: echo second
+`,
+			updatedFiles: []string{certFile, keyFile},
+			setupMocks: func(mockExecuter *executer.MockExecuter) {
+				expectExecCalls(mockExecuter, []command{{"echo", []string{"first"}}, {"echo", []string{"second"}}})
+			},
+		},
+		{
+			name: "When an action fails it should return an error and skip the remaining actions",
+			actions: `
+- run: echo first
+- run: echo second
+`,
+			setupMocks: func(mockExecuter *executer.MockExecuter) {
+				mockExecuter.EXPECT().ExecuteWithContextFromDir(gomock.Any(), "", "echo", []string{"first"}, gomock.Any()).
+					Return("", "failed", 1).Times(1)
+			},
+			expectedErr: "test hook action #1",
+		},
+		{
+			name: "When a path condition matches an updated file it should run the action with the file in its variables",
+			actions: `
+- if:
+  - path: /etc/otelcol/certs/otel.crt
+    op: [updated]
+  run: echo ${ Path }
+`,
+			updatedFiles: []string{certFile, keyFile},
+			setupMocks: func(mockExecuter *executer.MockExecuter) {
+				expectExecCalls(mockExecuter, []command{{"echo", []string{certFile}}})
+			},
+		},
+		{
+			name: "When a path condition does not match it should skip the action",
+			actions: `
+- if:
+  - path: /etc/otelcol/certs/
+    op: [created]
+  run: echo created
+`,
+			updatedFiles: []string{certFile, keyFile},
+			setupMocks: func(mockExecuter *executer.MockExecuter) {
+				expectExecCalls(mockExecuter, nil)
+			},
+		},
+		{
+			name:    "When an action's command is not installed it should skip the action like a lifecycle hook",
+			actions: "- run: /nonexistent/restart-service",
+			setupMocks: func(mockExecuter *executer.MockExecuter) {
+				expectExecCalls(mockExecuter, nil)
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			var actions []v1beta1.HookAction
+			require.NoError(yaml.Unmarshal([]byte(tc.actions), &actions))
+
+			mockExecuter := executer.NewMockExecuter(ctrl)
+			tc.setupMocks(mockExecuter)
+			hookManager := NewManager(createTempHooksDir(t, map[string]string{}), mockExecuter, log.NewPrefixLogger("test"))
+
+			err := hookManager.RunActions(context.Background(), "test", actions, tc.createdFiles, tc.updatedFiles)
+			if tc.expectedErr != "" {
+				require.ErrorContains(err, tc.expectedErr)
+				return
+			}
+			require.NoError(err)
+		})
 	}
 }

@@ -219,6 +219,9 @@ RUN mkdir -p /etc/flightctl/certs.d && \
     config:
       cert-path: "/etc/otelcol/certs/otel.crt"
       key-path: "/etc/otelcol/certs/otel.key"
+  afterUpdate:
+    - run: systemctl try-restart otelcol.service
+      timeout: 30s
 EOF
 
 # Create systemd unit that waits for certificates before starting
@@ -248,12 +251,17 @@ This configuration automatically:
 - Extracts and decodes the CA certificate from `config.yaml`
 - Installs the OpenTelemetry Collector package
 - Configures the Flight Control agent to automatically provision and renew the device certificate needed for mTLS
+- Restarts the collector after the agent writes a new certificate, so the collector uses the renewed certificate
 - Collects CPU and memory metrics every 10 seconds
 - Sends metrics to the Telemetry Gateway over gRPC port 4317
 - Ensures the collector starts only after the agent has written the required certificates
 
 > [!NOTE]
 > The device certificate is automatically provisioned and renewed by the Flight Control agent. The systemd unit waits up to 2 minutes for the certificates to be available before starting the collector.
+
+The optional `afterUpdate` list in a certificate configuration contains actions that the agent runs after it has written a new certificate and key, both for the first certificate and for each renewal. Use it for services that read their certificate only at startup, such as the OpenTelemetry Collector without the `reload_interval` TLS setting.
+
+The actions use the same format and run the same way as [device lifecycle hook](../using/managing-devices.md#using-device-lifecycle-hooks) actions. A path condition matches the certificate and key files, which count as `created` for the first certificate and as `updated` for each renewal, and sets the `${ Path }` and `${ Files }` variables. If the `afterUpdate` list is invalid or an action fails, the agent logs the error and still stores and renews the certificate.
 
 ### Signing and Publishing the OS Image (bootc)
 

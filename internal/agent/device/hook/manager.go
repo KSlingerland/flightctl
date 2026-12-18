@@ -43,6 +43,11 @@ type Manager interface {
 	// string is set internally by each method.
 	OnBeforeEnrolling(ctx context.Context, enrollCtx *EnrollmentContext) error
 	OnAfterEnrolling(ctx context.Context, enrollCtx *EnrollmentContext) error
+	// RunActions runs actions defined outside the hooks.d directories, such as
+	// a certificate's afterUpdate actions, the same way as lifecycle hook
+	// actions. Path conditions match createdFiles and updatedFiles. label names
+	// the actions in logs and errors.
+	RunActions(ctx context.Context, label string, actions []api.HookAction, createdFiles, updatedFiles []string) error
 }
 
 type manager struct {
@@ -131,6 +136,23 @@ func (m *manager) OnAfterEnrolling(ctx context.Context, enrollCtx *EnrollmentCon
 	actionCtx := newEnrollmentActionContext(hookType, string(jsonBytes))
 
 	return m.loadAndExecuteActionsFromDirs(ctx, actionCtx, []string{ReadOnlyConfigDir})
+}
+
+func (m *manager) RunActions(ctx context.Context, label string, actions []api.HookAction, createdFiles, updatedFiles []string) error {
+	actionCtx := newActionContext("", nil, nil, false)
+	actionCtx.label = label
+	for _, f := range createdFiles {
+		actionCtx.createdFiles[f] = api.FileSpec{}
+	}
+	for _, f := range updatedFiles {
+		actionCtx.updatedFiles[f] = api.FileSpec{}
+	}
+
+	sourced := make([]sourcedHookAction, 0, len(actions))
+	for _, action := range actions {
+		sourced = append(sourced, sourcedHookAction{source: label, action: action})
+	}
+	return m.executeActions(ctx, sourced, actionCtx)
 }
 
 // loadAndExecuteActionsFromDirs loads hook actions from the given config roots
@@ -243,7 +265,7 @@ func (m *manager) executeActions(ctx context.Context, actions []sourcedHookActio
 	for i, sourced := range actions {
 		action := sourced.action
 		if err := checkActionDependency(action); err != nil {
-			m.log.Debugf("Skipping %s hook action #%d: dependencies not met: %v", actionCtx.hook, i+1, err)
+			m.log.Debugf("Skipping %s hook action #%d: dependencies not met: %v", actionCtx.name(), i+1, err)
 			continue
 		}
 		if action.If != nil {
@@ -251,10 +273,10 @@ func (m *manager) executeActions(ctx context.Context, actions []sourcedHookActio
 			for j, condition := range *action.If {
 				conditionMet, err := checkCondition(&condition, actionCtx)
 				if err != nil {
-					return fmt.Errorf("failed to check %s hook action #%d condition #%d: %w", actionCtx.hook, i+1, j+1, err)
+					return fmt.Errorf("failed to check %s hook action #%d condition #%d: %w", actionCtx.name(), i+1, j+1, err)
 				}
 				if !conditionMet {
-					m.log.Debugf("Skipping %s hook action #%d condition #%d: condition not met", actionCtx.hook, i+1, j+1)
+					m.log.Debugf("Skipping %s hook action #%d condition #%d: condition not met", actionCtx.name(), i+1, j+1)
 					conditionsMet = false
 					break
 				}
@@ -270,7 +292,7 @@ func (m *manager) executeActions(ctx context.Context, actions []sourcedHookActio
 		}
 		actionCtx.actionSource = sourced.source
 		if err := executeAction(ctx, m.exec, m.log, action, actionCtx, actionTimeout); err != nil {
-			return fmt.Errorf("%w: %s hook action #%d: %w", errors.ErrFailedToExecute, actionCtx.hook, i+1, err)
+			return fmt.Errorf("%w: %s hook action #%d: %w", errors.ErrFailedToExecute, actionCtx.name(), i+1, err)
 		}
 		actionCtx.actionSource = ""
 	}

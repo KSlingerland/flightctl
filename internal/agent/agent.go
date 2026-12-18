@@ -445,6 +445,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		identityProvider,
 		statusManager,
 		systemInfoManager,
+		hookManager,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to initialize certificate manager: %w", err)

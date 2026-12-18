@@ -43,7 +43,10 @@ const (
 )
 
 type actionContext struct {
-	hook            api.DeviceLifecycleHookType
+	hook api.DeviceLifecycleHookType
+	// label names actions that don't belong to a lifecycle hook, such as a
+	// certificate's afterUpdate actions, in logs and errors.
+	label           string
 	systemRebooted  bool
 	createdFiles    map[string]api.FileSpec
 	updatedFiles    map[string]api.FileSpec
@@ -88,6 +91,14 @@ func newEnrollmentActionContext(hook api.DeviceLifecycleHookType, hookContextJSO
 		commandLineVars: make(map[CommandLineVarKey]string),
 		hookContextJSON: hookContextJSON,
 	}
+}
+
+// name returns the label of the actions, or the lifecycle hook they belong to.
+func (a *actionContext) name() string {
+	if a.label != "" {
+		return a.label
+	}
+	return string(a.hook)
 }
 
 func resetCommandLineVars(actionCtx *actionContext) {
@@ -217,7 +228,7 @@ func executeRunAction(ctx context.Context, exec executer.Executer, log *log.Pref
 		log.Errorf("Running %q returned with exit code %d: %s", commandLine, exitCode, stderr)
 		return fmt.Errorf("%w (%d): %s", errors.ErrExitCode, exitCode, stderr)
 	}
-	log.Infof("Hook %s executed %q without error", actionCtx.hook, commandLine)
+	log.Infof("Hook %s executed %q without error", actionCtx.name(), commandLine)
 
 	return nil
 }

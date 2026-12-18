@@ -124,6 +124,20 @@ func (mr *MockManagerMockRecorder) OnBeforeUpdating(ctx, current, desired any) *
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnBeforeUpdating", reflect.TypeOf((*MockManager)(nil).OnBeforeUpdating), ctx, current, desired)
 }
 
+// RunActions mocks base method.
+func (m *MockManager) RunActions(ctx context.Context, label string, actions []v1beta1.HookAction, createdFiles, updatedFiles []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RunActions", ctx, label, actions, createdFiles, updatedFiles)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RunActions indicates an expected call of RunActions.
+func (mr *MockManagerMockRecorder) RunActions(ctx, label, actions, createdFiles, updatedFiles any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunActions", reflect.TypeOf((*MockManager)(nil).RunActions), ctx, label, actions, createdFiles, updatedFiles)
+}
+
 // Sync mocks base method.
 func (m *MockManager) Sync(current, desired *v1beta1.DeviceSpec) error {
 	m.ctrl.T.Helper()

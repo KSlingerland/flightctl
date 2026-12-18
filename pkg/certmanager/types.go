@@ -225,6 +225,10 @@ type CertificateConfig struct {
 	// Example: 50 means renew when 50% of the lifetime remains (i.e., halfway through lifetime).
 	// If RenewBefore is set and valid, RenewBeforePercentage is ignored.
 	RenewBeforePercentage *int32 `json:"renewBeforePercentage,omitempty"`
+	// AfterUpdate holds actions to run after a newly provisioned certificate has
+	// been stored, as JSON. The certificate manager does not interpret it; the
+	// storage factory that runs the actions defines and validates the format.
+	AfterUpdate json.RawMessage `json:"afterUpdate,omitempty"`
 }
 
 // StorageConfig defines storage provider configuration including type and type-specific settings.
@@ -250,8 +254,9 @@ type ProvisionerConfig struct {
 //   - Same provisioner type and configuration
 //   - Same storage type and configuration
 //
-// Note: Renewal policy fields (e.g. RenewBeforeExpiry) are intentionally ignored;
-// they affect *when* to renew, not whether provisioner/storage intent changed.
+// Note: Renewal policy fields (e.g. RenewBeforeExpiry) and AfterUpdate are
+// intentionally ignored; they affect *when* to renew and what happens after a
+// renewal, not whether provisioner/storage intent changed.
 func (c CertificateConfig) Equal(other CertificateConfig) bool {
 	if c.Name != other.Name {
 		return false

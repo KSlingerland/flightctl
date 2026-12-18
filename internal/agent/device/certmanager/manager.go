@@ -12,6 +12,7 @@ import (
 	"github.com/flightctl/flightctl/internal/agent/device/certmanager/provider"
 	"github.com/flightctl/flightctl/internal/agent/device/certmanager/provider/management"
 	"github.com/flightctl/flightctl/internal/agent/device/fileio"
+	"github.com/flightctl/flightctl/internal/agent/device/hook"
 	"github.com/flightctl/flightctl/internal/agent/device/status"
 	"github.com/flightctl/flightctl/internal/agent/device/systeminfo"
 	"github.com/flightctl/flightctl/internal/agent/identity"
@@ -46,6 +47,7 @@ func NewAgentCertManager(
 	identityProvider identity.Provider,
 	statusManager status.Manager,
 	systemInfoManager systeminfo.Manager,
+	hookManager hook.Manager,
 ) (*AgentCertManager, error) {
 	if log == nil {
 		return nil, fmt.Errorf("logger is nil")
@@ -61,6 +63,9 @@ func NewAgentCertManager(
 	}
 	if idFactory == nil {
 		return nil, fmt.Errorf("idFactory is nil")
+	}
+	if hookManager == nil {
+		return nil, fmt.Errorf("hookManager is nil")
 	}
 
 	// Base provisioner: issues/renews the management certificate.
@@ -119,7 +124,8 @@ func NewAgentCertManager(
 			provider.NewCSRProvisionerFactory(deviceName, managementClient, idFactory),
 		),
 		pkgcertmanager.WithStorageFactory(
-			provider.NewFileSystemStorageFactory(readWriter),
+			// Run each certificate's afterUpdate actions once it has been stored.
+			provider.WithAfterUpdateActions(hookManager, provider.NewFileSystemStorageFactory(readWriter)),
 		),
 	)
 	if err != nil {
