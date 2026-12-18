@@ -137,7 +137,7 @@ An OpenTelemetry-based gateway for collecting and forwarding telemetry data from
 
 **Overview:**
 
-- Receiving telemetry from agents via OTEL protocol (metrics, traces)
+- Receiving telemetry from devices via OTLP (metrics, and logs and traces when forwarding is configured)
 - Routing telemetry to configured backends
 
 **Dependencies:** Observability backend (Prometheus)

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/flightctl/flightctl/internal/config"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/confmap"
 	"sigs.k8s.io/yaml"
 )
@@ -209,6 +210,138 @@ telemetrygateway:
 	}
 	if !found {
 		t.Error("expected 'otlphttp' in pipeline exporters")
+	}
+}
+
+func TestBuildOTelConfigMap_Pipelines(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		// wantPipelines maps each expected pipeline to its exporters.
+		wantPipelines map[string][]string
+	}{
+		{
+			name: "When only Prometheus export is configured it should only build a metrics pipeline",
+			yaml: `
+telemetrygateway:
+  export:
+    prometheus: "0.0.0.0:9464"
+`,
+			wantPipelines: map[string][]string{
+				"metrics": {"prometheus"},
+			},
+		},
+		{
+			name: "When a gRPC forward endpoint is configured it should build logs and traces pipelines",
+			yaml: `
+telemetrygateway:
+  forward:
+    endpoint: "collector.example.com:4317"
+`,
+			wantPipelines: map[string][]string{
+				"metrics": {"otlp"},
+				"logs":    {"otlp"},
+				"traces":  {"otlp"},
+			},
+		},
+		{
+			name: "When an HTTP forward endpoint is configured it should build logs and traces pipelines",
+			yaml: `
+telemetrygateway:
+  forward:
+    endpoint: "https://ingest.example.com/api/v2/otlp"
+`,
+			wantPipelines: map[string][]string{
+				"metrics": {"otlphttp"},
+				"logs":    {"otlphttp"},
+				"traces":  {"otlphttp"},
+			},
+		},
+		{
+			name: "When Prometheus export and forwarding are configured it should send logs and traces only to the forward exporter",
+			yaml: `
+telemetrygateway:
+  export:
+    prometheus: "0.0.0.0:9464"
+  forward:
+    endpoint: "collector.example.com:4317"
+`,
+			wantPipelines: map[string][]string{
+				"metrics": {"prometheus", "otlp"},
+				"logs":    {"otlp"},
+				"traces":  {"otlp"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root, err := buildOTelConfigMap(forwardCfg(t, tt.yaml))
+			require.NoError(t, err)
+
+			pipelines := root["service"].(map[string]any)["pipelines"].(map[string]any)
+			require.Len(t, pipelines, len(tt.wantPipelines))
+			for name, wantExporters := range tt.wantPipelines {
+				pipeline, ok := pipelines[name].(map[string]any)
+				require.True(t, ok, "expected %q pipeline", name)
+				require.Equal(t, []string{"otlp/device"}, pipeline["receivers"])
+				require.Equal(t, []string{"deviceattrs"}, pipeline["processors"])
+				require.Equal(t, wantExporters, pipeline["exporters"])
+			}
+		})
+	}
+}
+
+func TestBuildOTelConfigMap_HTTPForwardSignalEndpoints(t *testing.T) {
+	tests := []struct {
+		name     string
+		endpoint string
+		// want maps exporter config keys to expected values; keys not listed must be absent.
+		want map[string]string
+	}{
+		{
+			name:     "When the endpoint is a base URL it should let the exporter append each signal path",
+			endpoint: "https://ingest.example.com/api/v2/otlp",
+			want: map[string]string{
+				"endpoint": "https://ingest.example.com/api/v2/otlp",
+			},
+		},
+		{
+			name:     "When the endpoint targets the metrics path it should derive the logs and traces paths",
+			endpoint: "https://ingest.example.com/otlp/v1/metrics",
+			want: map[string]string{
+				"metrics_endpoint": "https://ingest.example.com/otlp/v1/metrics",
+				"logs_endpoint":    "https://ingest.example.com/otlp/v1/logs",
+				"traces_endpoint":  "https://ingest.example.com/otlp/v1/traces",
+			},
+		},
+		{
+			name:     "When the metrics path has a trailing slash and a port it should derive the logs and traces paths",
+			endpoint: "http://localhost:4318/v1/metrics/",
+			want: map[string]string{
+				"metrics_endpoint": "http://localhost:4318/v1/metrics/",
+				"logs_endpoint":    "http://localhost:4318/v1/logs",
+				"traces_endpoint":  "http://localhost:4318/v1/traces",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := forwardCfg(t, "telemetrygateway:\n  forward:\n    endpoint: \""+tt.endpoint+"\"\n")
+			root, err := buildOTelConfigMap(cfg)
+			require.NoError(t, err)
+
+			httpExp := root["exporters"].(map[string]any)["otlphttp"].(map[string]any)
+			for _, key := range []string{"endpoint", "metrics_endpoint", "logs_endpoint", "traces_endpoint"} {
+				want, ok := tt.want[key]
+				if !ok {
+					require.NotContains(t, httpExp, key)
+					continue
+				}
+				require.Equal(t, want, httpExp[key], key)
+			}
+		})
 	}
 }
 

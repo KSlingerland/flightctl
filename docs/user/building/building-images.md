@@ -255,6 +255,8 @@ This configuration automatically:
 > [!NOTE]
 > The device certificate is automatically provisioned and renewed by the Flight Control agent. The systemd unit waits up to 2 minutes for the certificates to be available before starting the collector.
 
+To also send logs or traces from the device, add `logs` or `traces` pipelines that use the same `otlp` exporter. The Telemetry Gateway accepts logs and traces only when [Telemetry Gateway forwarding](../installing/deploying-observability-linux.md#configuring-telemetry-gateway-forwarding-optional) is configured.
+
 ### Signing and Publishing the OS Image (bootc)
 
 There are several methods for signing container images. We will focus on signing with [Sigstore](https://www.sigstore.dev/) signatures using a private key. For other options, refer to the [RHEL](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/building_running_and_managing_containers/assembly_signing-container-images_building-running-and-managing-containers) or [cosign](https://github.com/sigstore/cosign) documentations.

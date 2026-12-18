@@ -31,12 +31,18 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/common/expfmt"
+	collectorlogs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectormetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"sigs.k8s.io/yaml"
 )
@@ -212,6 +218,15 @@ service:
 				return receiveTestMetrics(ctx, promAddr)
 			}, timeout, polling).Should(BeNil())
 		})
+
+		It("When forwarding is not configured it should reject logs and traces", func() {
+			cc := dialGatewayAsDevice(ctx, caClient, otlpAddr)
+
+			rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			Expect(status.Code(exportTestLogs(rpcCtx, cc))).To(Equal(codes.Unimplemented))
+			Expect(status.Code(exportTestTraces(rpcCtx, cc))).To(Equal(codes.Unimplemented))
+		})
 	})
 
 	Context("forwarding", func() {
@@ -320,6 +335,30 @@ service:
 
 			verifyDeviceAttrs(forwardedReq, "test_tg_metric", "testdevice")
 		})
+
+		It("When a device sends logs it should forward them with device attributes", func() {
+			cc := dialGatewayAsDevice(ctx, caClient, otlpAddr)
+
+			rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			Expect(exportTestLogs(rpcCtx, cc)).To(Succeed())
+
+			var forwardedReq *collectorlogs.ExportLogsServiceRequest
+			Eventually(forwardMC.logs.ch, timeout).Should(Receive(&forwardedReq), "downstream collector did not receive forwarded logs")
+			verifyForwardedLogs(forwardedReq, "testdevice")
+		})
+
+		It("When a device sends traces it should forward them with device attributes", func() {
+			cc := dialGatewayAsDevice(ctx, caClient, otlpAddr)
+
+			rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			Expect(exportTestTraces(rpcCtx, cc)).To(Succeed())
+
+			var forwardedReq *collectortrace.ExportTraceServiceRequest
+			Eventually(forwardMC.traces.ch, timeout).Should(Receive(&forwardedReq), "downstream collector did not receive forwarded traces")
+			verifyForwardedTraces(forwardedReq, "testdevice")
+		})
 	})
 
 	Context("HTTP forwarding", func() {
@@ -387,6 +426,76 @@ service:
 			Expect(req.headers.Get("Authorization")).To(Equal("Api-Token test-token-123"))
 			Expect(req.headers.Get("X-Custom-Header")).To(Equal("custom-value"))
 			verifyDeviceAttrs(req.metrics, "test_tg_metric", "testdevice")
+		})
+
+		It("When a device sends logs and traces it should forward them via OTLP/HTTP with custom headers", func() {
+			cc := dialGatewayAsDevice(ctx, caClient, otlpAddr)
+
+			rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			Expect(exportTestLogs(rpcCtx, cc)).To(Succeed())
+			Expect(exportTestTraces(rpcCtx, cc)).To(Succeed())
+
+			Eventually(httpMC.findLogsRequest, timeout, polling).ShouldNot(BeNil(), "HTTP collector did not receive forwarded logs")
+			logsReq := httpMC.findLogsRequest()
+			Expect(logsReq.headers.Get("Authorization")).To(Equal("Api-Token test-token-123"))
+			verifyForwardedLogs(logsReq.logs, "testdevice")
+
+			Eventually(httpMC.findTracesRequest, timeout, polling).ShouldNot(BeNil(), "HTTP collector did not receive forwarded traces")
+			tracesReq := httpMC.findTracesRequest()
+			Expect(tracesReq.headers.Get("Authorization")).To(Equal("Api-Token test-token-123"))
+			verifyForwardedTraces(tracesReq.traces, "testdevice")
+		})
+	})
+
+	Context("HTTP forwarding to an explicit metrics endpoint", func() {
+		var (
+			httpStop func()
+			httpMC   *mockHTTPOTLPCollector
+		)
+
+		BeforeEach(func() {
+			dsPriv, dsCert, err := makeKeyPairAndCSR(ctx, caClient, caClient.Cfg.ServerSvcSignerName, "svc-http-collector", 365)
+			Expect(err).ToNot(HaveOccurred())
+
+			endpoint, stop, mc, startErr := startMockHTTPCollector(dsCert, dsPriv)
+			Expect(startErr).ToNot(HaveOccurred())
+			httpStop, httpMC = stop, mc
+
+			cfgMutators = append(cfgMutators, func(c *config.Config) {
+				snippet := fmt.Appendf(nil,
+					"telemetrygateway:\n  export: null\n  forward:\n    endpoint: %q\n    tls:\n      insecureSkipTlsVerify: true\n",
+					endpoint+"/v1/metrics",
+				)
+				_ = yaml.Unmarshal(snippet, c)
+			})
+		})
+
+		AfterEach(func() {
+			if httpStop != nil {
+				httpStop()
+			}
+		})
+
+		It("When the endpoint targets the metrics path it should forward logs and traces to the matching signal paths", func() {
+			cc := dialGatewayAsDevice(ctx, caClient, otlpAddr)
+
+			rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			Expect(exportTestMetrics(rpcCtx, cc)).To(Succeed())
+			Expect(exportTestLogs(rpcCtx, cc)).To(Succeed())
+			Expect(exportTestTraces(rpcCtx, cc)).To(Succeed())
+
+			Eventually(func() *httpOTLPRequest {
+				return httpMC.findRequestByMetric("test_tg_metric")
+			}, timeout, polling).ShouldNot(BeNil(), "HTTP collector did not receive forwarded metric")
+			verifyDeviceAttrs(httpMC.findRequestByMetric("test_tg_metric").metrics, "test_tg_metric", "testdevice")
+
+			Eventually(httpMC.findLogsRequest, timeout, polling).ShouldNot(BeNil(), "HTTP collector did not receive forwarded logs")
+			verifyForwardedLogs(httpMC.findLogsRequest().logs, "testdevice")
+
+			Eventually(httpMC.findTracesRequest, timeout, polling).ShouldNot(BeNil(), "HTTP collector did not receive forwarded traces")
+			verifyForwardedTraces(httpMC.findTracesRequest().traces, "testdevice")
 		})
 	})
 
@@ -883,6 +992,52 @@ func verifyDeviceAttrs(req *collectormetrics.ExportMetricsServiceRequest, metric
 	Expect(found).To(BeTrue(), "metric %q not found in request", metricName)
 }
 
+func verifyResourceDeviceAttrs(res *resourcepb.Resource, expectedDeviceID string) {
+	GinkgoHelper()
+	var deviceID, orgID string
+	for _, attr := range res.GetAttributes() {
+		switch attr.Key {
+		case "device_id":
+			deviceID = attr.Value.GetStringValue()
+		case "org_id":
+			orgID = attr.Value.GetStringValue()
+		}
+	}
+	Expect(deviceID).To(Equal(expectedDeviceID), "resource attribute device_id mismatch")
+	Expect(orgID).ToNot(BeEmpty(), "resource attribute org_id should not be empty")
+}
+
+func verifyForwardedLogs(req *collectorlogs.ExportLogsServiceRequest, expectedDeviceID string) {
+	GinkgoHelper()
+	Expect(req.GetResourceLogs()).To(HaveLen(1))
+	rl := req.GetResourceLogs()[0]
+	verifyResourceDeviceAttrs(rl.GetResource(), expectedDeviceID)
+	Expect(rl.GetScopeLogs()).To(HaveLen(1))
+	Expect(rl.GetScopeLogs()[0].GetLogRecords()).To(HaveLen(1))
+	Expect(rl.GetScopeLogs()[0].GetLogRecords()[0].GetBody().GetStringValue()).To(Equal("test_tg_log"))
+}
+
+func verifyForwardedTraces(req *collectortrace.ExportTraceServiceRequest, expectedDeviceID string) {
+	GinkgoHelper()
+	Expect(req.GetResourceSpans()).To(HaveLen(1))
+	rs := req.GetResourceSpans()[0]
+	verifyResourceDeviceAttrs(rs.GetResource(), expectedDeviceID)
+	Expect(rs.GetScopeSpans()).To(HaveLen(1))
+	Expect(rs.GetScopeSpans()[0].GetSpans()).To(HaveLen(1))
+	Expect(rs.GetScopeSpans()[0].GetSpans()[0].GetName()).To(Equal("test_tg_span"))
+}
+
+// dialGatewayAsDevice opens a gRPC connection to the gateway using a device client certificate.
+func dialGatewayAsDevice(ctx context.Context, caClient *icrypto.CAClient, otlpAddr string) *grpc.ClientConn {
+	GinkgoHelper()
+	tlsCfg, err := newGatewayClientTLSConfig(ctx, caClient, "client-testdevice")
+	Expect(err).ToNot(HaveOccurred())
+	cc, err := grpc.NewClient(otlpAddr, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
+	Expect(err).ToNot(HaveOccurred())
+	DeferCleanup(cc.Close)
+	return cc
+}
+
 func createConfig(serverCrt string, serverKey string, caPath string, otlpAddr string) *config.Config {
 	config := config.NewDefault()
 	config.TelemetryGateway.LogLevel = "debug"
@@ -955,6 +1110,52 @@ func exportTestMetrics(ctx context.Context, conn *grpc.ClientConn) error {
 								},
 							},
 						},
+					},
+				},
+			},
+		},
+	})
+	return err
+}
+
+func exportTestLogs(ctx context.Context, conn *grpc.ClientConn) error {
+	logsClient := collectorlogs.NewLogsServiceClient(conn)
+
+	_, err := logsClient.Export(ctx, &collectorlogs.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{
+			{
+				Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{}},
+				ScopeLogs: []*logspb.ScopeLogs{
+					{
+						LogRecords: []*logspb.LogRecord{{
+							TimeUnixNano: uint64(time.Now().UnixNano()), // #nosec G115 -- current time is positive
+							Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "test_tg_log"}},
+						}},
+					},
+				},
+			},
+		},
+	})
+	return err
+}
+
+func exportTestTraces(ctx context.Context, conn *grpc.ClientConn) error {
+	traceClient := collectortrace.NewTraceServiceClient(conn)
+
+	now := uint64(time.Now().UnixNano()) // #nosec G115 -- current time is positive
+	_, err := traceClient.Export(ctx, &collectortrace.ExportTraceServiceRequest{
+		ResourceSpans: []*tracepb.ResourceSpans{
+			{
+				Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{}},
+				ScopeSpans: []*tracepb.ScopeSpans{
+					{
+						Spans: []*tracepb.Span{{
+							TraceId:           []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+							SpanId:            []byte{1, 2, 3, 4, 5, 6, 7, 8},
+							Name:              "test_tg_span",
+							StartTimeUnixNano: now,
+							EndTimeUnixNano:   now,
+						}},
 					},
 				},
 			},
@@ -1260,8 +1461,11 @@ func dialableAddress(addr string) string {
 
 // ---- Mock downstream OTLP HTTP collector (TLS, no client certs) ----
 
+// httpOTLPRequest holds one received request; only the field matching its signal path is set.
 type httpOTLPRequest struct {
 	metrics *collectormetrics.ExportMetricsServiceRequest
+	logs    *collectorlogs.ExportLogsServiceRequest
+	traces  *collectortrace.ExportTraceServiceRequest
 	headers http.Header
 }
 
@@ -1270,11 +1474,32 @@ type mockHTTPOTLPCollector struct {
 	reqs []httpOTLPRequest
 }
 
+func (m *mockHTTPOTLPCollector) findLogsRequest() *httpOTLPRequest {
+	return m.findRequest(func(r httpOTLPRequest) bool { return r.logs != nil })
+}
+
+func (m *mockHTTPOTLPCollector) findTracesRequest() *httpOTLPRequest {
+	return m.findRequest(func(r httpOTLPRequest) bool { return r.traces != nil })
+}
+
+func (m *mockHTTPOTLPCollector) findRequest(match func(httpOTLPRequest) bool) *httpOTLPRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.reqs {
+		if match(m.reqs[i]) {
+			req := m.reqs[i]
+			req.headers = req.headers.Clone()
+			return &req
+		}
+	}
+	return nil
+}
+
 func (m *mockHTTPOTLPCollector) findRequestByMetric(name string) *httpOTLPRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := range m.reqs {
-		for _, rm := range m.reqs[i].metrics.ResourceMetrics {
+		for _, rm := range m.reqs[i].metrics.GetResourceMetrics() {
 			for _, sm := range rm.ScopeMetrics {
 				for _, metric := range sm.Metrics {
 					if metric.GetName() == name {
@@ -1306,17 +1531,31 @@ func (m *mockHTTPOTLPCollector) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	var req collectormetrics.ExportMetricsServiceRequest
-	if err := proto.Unmarshal(body, &req); err != nil {
+	rec := httpOTLPRequest{headers: r.Header.Clone()}
+	var req, resp proto.Message
+	switch r.URL.Path {
+	case "/v1/metrics":
+		rec.metrics = &collectormetrics.ExportMetricsServiceRequest{}
+		req, resp = rec.metrics, &collectormetrics.ExportMetricsServiceResponse{}
+	case "/v1/logs":
+		rec.logs = &collectorlogs.ExportLogsServiceRequest{}
+		req, resp = rec.logs, &collectorlogs.ExportLogsServiceResponse{}
+	case "/v1/traces":
+		rec.traces = &collectortrace.ExportTraceServiceRequest{}
+		req, resp = rec.traces, &collectortrace.ExportTraceServiceResponse{}
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if err := proto.Unmarshal(body, req); err != nil {
 		http.Error(w, "unmarshal proto", http.StatusBadRequest)
 		return
 	}
 
 	m.mu.Lock()
-	m.reqs = append(m.reqs, httpOTLPRequest{metrics: &req, headers: r.Header.Clone()})
+	m.reqs = append(m.reqs, rec)
 	m.mu.Unlock()
 
-	resp := &collectormetrics.ExportMetricsServiceResponse{}
 	out, _ := proto.Marshal(resp)
 	w.Header().Set("Content-Type", "application/x-protobuf")
 	w.WriteHeader(http.StatusOK)
@@ -1337,6 +1576,8 @@ func startMockHTTPCollector(serverCert *x509.Certificate, serverKey crypto.Priva
 
 	mux := http.NewServeMux()
 	mux.Handle("/v1/metrics", mc)
+	mux.Handle("/v1/logs", mc)
+	mux.Handle("/v1/traces", mc)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1370,6 +1611,8 @@ func startMockHTTPCollectorWithClientAuth(serverCert *x509.Certificate, serverKe
 
 	mux := http.NewServeMux()
 	mux.Handle("/v1/metrics", mc)
+	mux.Handle("/v1/logs", mc)
+	mux.Handle("/v1/traces", mc)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1391,11 +1634,17 @@ func startMockHTTPCollectorWithClientAuth(serverCert *x509.Certificate, serverKe
 
 type mockOTLPCollector struct {
 	collectormetrics.UnimplementedMetricsServiceServer
-	ch chan *collectormetrics.ExportMetricsServiceRequest
+	ch     chan *collectormetrics.ExportMetricsServiceRequest
+	logs   *mockOTLPLogsService
+	traces *mockOTLPTraceService
 }
 
 func newMockOTLPCollector() *mockOTLPCollector {
-	return &mockOTLPCollector{ch: make(chan *collectormetrics.ExportMetricsServiceRequest, 16)}
+	return &mockOTLPCollector{
+		ch:     make(chan *collectormetrics.ExportMetricsServiceRequest, 16),
+		logs:   &mockOTLPLogsService{ch: make(chan *collectorlogs.ExportLogsServiceRequest, 16)},
+		traces: &mockOTLPTraceService{ch: make(chan *collectortrace.ExportTraceServiceRequest, 16)},
+	}
 }
 
 func (m *mockOTLPCollector) Export(ctx context.Context, req *collectormetrics.ExportMetricsServiceRequest) (*collectormetrics.ExportMetricsServiceResponse, error) {
@@ -1405,6 +1654,32 @@ func (m *mockOTLPCollector) Export(ctx context.Context, req *collectormetrics.Ex
 	default:
 	}
 	return &collectormetrics.ExportMetricsServiceResponse{}, nil
+}
+
+type mockOTLPLogsService struct {
+	collectorlogs.UnimplementedLogsServiceServer
+	ch chan *collectorlogs.ExportLogsServiceRequest
+}
+
+func (m *mockOTLPLogsService) Export(ctx context.Context, req *collectorlogs.ExportLogsServiceRequest) (*collectorlogs.ExportLogsServiceResponse, error) {
+	select {
+	case m.ch <- req:
+	default:
+	}
+	return &collectorlogs.ExportLogsServiceResponse{}, nil
+}
+
+type mockOTLPTraceService struct {
+	collectortrace.UnimplementedTraceServiceServer
+	ch chan *collectortrace.ExportTraceServiceRequest
+}
+
+func (m *mockOTLPTraceService) Export(ctx context.Context, req *collectortrace.ExportTraceServiceRequest) (*collectortrace.ExportTraceServiceResponse, error) {
+	select {
+	case m.ch <- req:
+	default:
+	}
+	return &collectortrace.ExportTraceServiceResponse{}, nil
 }
 
 // Starts a TLS-enabled OTLP gRPC server that REQUIRES client certs.
@@ -1433,6 +1708,8 @@ func startMockCollector(serverCert *x509.Certificate, serverKey crypto.PrivateKe
 
 	s := grpc.NewServer(grpc.Creds(credentials.NewTLS(tcfg)))
 	collectormetrics.RegisterMetricsServiceServer(s, mc)
+	collectorlogs.RegisterLogsServiceServer(s, mc.logs)
+	collectortrace.RegisterTraceServiceServer(s, mc.traces)
 
 	go func() { _ = s.Serve(lis) }()
 	stop = func() {

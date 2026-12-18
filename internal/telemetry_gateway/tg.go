@@ -227,6 +227,7 @@ func (p *strictEnvProvider) Shutdown(ctx context.Context) error { return p.inner
 func buildOTelConfigMap(cfg *config.Config) (map[string]any, error) {
 	exporterNames := []string{}
 	exporters := map[string]any{}
+	forwardExporter := ""
 
 	if cfg.TelemetryGateway.Export != nil && cfg.TelemetryGateway.Export.Prometheus != "" {
 		exporters["prometheus"] = map[string]any{
@@ -263,12 +264,14 @@ func buildOTelConfigMap(cfg *config.Config) (map[string]any, error) {
 			if err := validateHTTPEndpoint(fwd.Endpoint); err != nil {
 				return nil, fmt.Errorf("forward endpoint: %w", err)
 			}
-			// The HTTP exporter appends /v1/metrics to endpoint. Use an
-			// explicit metrics endpoint only when the configured URL already
-			// contains that signal path, otherwise preserve backend base paths.
+			// The HTTP exporter appends /v1/<signal> to endpoint. Use explicit
+			// signal endpoints only when the configured URL already contains
+			// the metrics path, otherwise preserve backend base paths.
 			if isOTLPHTTPMetricsEndpoint(fwd.Endpoint) {
 				delete(exporterCfg, "endpoint")
 				exporterCfg["metrics_endpoint"] = fwd.Endpoint
+				exporterCfg["logs_endpoint"] = otlpHTTPSignalEndpoint(fwd.Endpoint, "logs")
+				exporterCfg["traces_endpoint"] = otlpHTTPSignalEndpoint(fwd.Endpoint, "traces")
 			}
 			if len(fwd.Headers) > 0 {
 				headers := make(map[string]string, len(fwd.Headers))
@@ -282,9 +285,29 @@ func buildOTelConfigMap(cfg *config.Config) (map[string]any, error) {
 		}
 		exporters[exporterKey] = exporterCfg
 		exporterNames = append(exporterNames, exporterKey)
+		forwardExporter = exporterKey
 	}
 	if len(exporterNames) == 0 {
 		return nil, fmt.Errorf("no exporters configured")
+	}
+
+	pipelines := map[string]any{
+		"metrics": map[string]any{
+			"receivers":  []string{"otlp/device"},
+			"processors": []string{"deviceattrs"},
+			"exporters":  exporterNames,
+		},
+	}
+	// The Prometheus exporter only supports metrics, so logs and traces are
+	// accepted only when they can be forwarded.
+	if forwardExporter != "" {
+		for _, signal := range []string{"logs", "traces"} {
+			pipelines[signal] = map[string]any{
+				"receivers":  []string{"otlp/device"},
+				"processors": []string{"deviceattrs"},
+				"exporters":  []string{forwardExporter},
+			}
+		}
 	}
 
 	root := map[string]any{
@@ -310,13 +333,7 @@ func buildOTelConfigMap(cfg *config.Config) (map[string]any, error) {
 		"extensions": map[string]any{"deviceauth": map[string]any{}},
 		"service": map[string]any{
 			"extensions": []string{"deviceauth"},
-			"pipelines": map[string]any{
-				"metrics": map[string]any{
-					"receivers":  []string{"otlp/device"},
-					"processors": []string{"deviceattrs"},
-					"exporters":  exporterNames,
-				},
-			},
+			"pipelines":  pipelines,
 			"telemetry": map[string]any{
 				"logs": map[string]any{"level": cfg.TelemetryGateway.LogLevel},
 			},
@@ -332,4 +349,15 @@ func isOTLPHTTPMetricsEndpoint(endpoint string) bool {
 		return false
 	}
 	return strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/v1/metrics")
+}
+
+// otlpHTTPSignalEndpoint replaces the trailing /v1/metrics path of endpoint with the OTLP/HTTP path for signal.
+func otlpHTTPSignalEndpoint(endpoint, signal string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1/metrics") + "/v1/" + signal
+	u.RawPath = ""
+	return u.String()
 }

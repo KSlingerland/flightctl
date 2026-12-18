@@ -330,6 +330,12 @@ The gateway supports two forwarding protocols:
 
 The protocol is auto-detected from the endpoint format.
 
+When forwarding is configured, the gateway accepts metrics, logs, and traces from devices and forwards all three signals upstream. Without forwarding, the gateway accepts only metrics, because the Prometheus exporter supports only metrics.
+
+The gateway sets the `device_id` and `org_id` resource attributes on every signal from the device certificate and replaces any values that the device sends. For metrics, it also sets them as data point attributes.
+
+If an OTLP/HTTP endpoint ends with `/v1/metrics`, the gateway sends logs to `/v1/logs` and traces to `/v1/traces` under the same base path.
+
 Use forwarding when you:
 
 - Have an existing observability infrastructure that accepts OTLP
